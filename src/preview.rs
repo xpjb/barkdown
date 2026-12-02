@@ -287,10 +287,18 @@ enum LayoutContent {
         items: Vec<Part>,
         quote: bool,
         code: bool,
-        marker: Option<String>,
+        marker: Option<(String, f32)>,
     },
     Table(TableCache),
     Rule,
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 struct BlockCache {
     y: f32,
@@ -684,6 +692,8 @@ impl Preview {
     ) -> f32 {
         work.measured_rows += 1;
         let width = table.width / table.align.len() as f32;
+        let pad_x = size * 0.625;
+        let pad_y = size * 0.5;
         let mut height = size * self.body_style.unwrap().line_spacing;
         for (i, e) in row.cells.iter().enumerate() {
             let align = match table.align[i] {
@@ -697,14 +707,14 @@ impl Preview {
                 faces,
                 theme,
                 size,
-                width - 20.,
+                (width - 2. * pad_x).max(size),
                 align,
                 if header { inline::STRONG } else { 0 },
                 &[],
                 work,
             ));
         }
-        height + 16.
+        height + 2. * pad_y
     }
     /// No parsing occurs here. Stable column widths depend on viewport/schema,
     /// never newly streamed cell contents. Width/font changes may legitimately
@@ -886,15 +896,23 @@ impl Preview {
                             None,
                         ),
                         TextKind::Quote(n) => {
-                            (1., 0, (*n as f32 * 16.).min(width / 3.), true, None)
+                            (1., 0, (*n as f32 * size).min(width / 3.), true, None)
                         }
-                        TextKind::List { depth, marker } => (
-                            1.,
-                            0,
-                            (22. + *depth as f32 * 16.).min(width / 2.),
-                            false,
-                            Some(marker.clone()),
-                        ),
+                        TextKind::List { depth, marker } => {
+                            let marker_style = Style {
+                                chain: faces.prose[0],
+                                wrap_em: None,
+                                align: Align::Left,
+                                line_spacing: self.body_style.unwrap().line_spacing,
+                            };
+                            let marker_w = text
+                                .shape_transient(marker, &marker_style)
+                                .map_or(size, |h| text.measure(h).width_em() * size);
+                            let gutter = (marker_w + size * 0.45).max(size * 1.4);
+                            let marker_x = (*depth as f32 * size).min((width / 2. - gutter).max(0.));
+                            let text_x = (marker_x + gutter).min(width / 2.);
+                            (1., 0, text_x, false, Some((marker.clone(), marker_x)))
+                        }
                         _ => (1., 0, 0., false, None),
                     };
                     let h = self.ensure(
@@ -924,8 +942,9 @@ impl Preview {
                     )
                 }
                 Content::Code { lines, .. } => {
+                    let pad = size * 0.75;
                     let mut items = Vec::new();
-                    let mut y = 12.;
+                    let mut y = pad;
                     let syntax = self.syntax.block(block).to_vec();
                     for (e, paints) in lines.iter().zip(&syntax) {
                         let h = self.ensure(
@@ -934,7 +953,7 @@ impl Preview {
                             faces,
                             theme,
                             size * 0.9,
-                            width - 24.,
+                            (width - 2. * pad).max(size),
                             Align::Left,
                             inline::CODE,
                             paints,
@@ -942,7 +961,7 @@ impl Preview {
                         );
                         items.push(Part {
                             id: e.id,
-                            x: 12.,
+                            x: pad,
                             y,
                         });
                         y += h;
@@ -954,10 +973,10 @@ impl Preview {
                             code: true,
                             marker: None,
                         },
-                        y.max(size * self.body_style.unwrap().line_spacing) + 12.,
+                        y.max(size * self.body_style.unwrap().line_spacing) + pad,
                     )
                 }
-                Content::Rule => (LayoutContent::Rule, 12.),
+                Content::Rule => (LayoutContent::Rule, size * 0.75),
             };
             self.blocks.insert(
                 block.id,
@@ -1098,6 +1117,9 @@ impl Preview {
             rect: Rect::new(origin.x + x, origin.y + y, w, h),
             color,
         };
+        let rule = (size / 16.).max(1.);
+        let pad_x = size * 0.625;
+        let pad_y = size * 0.5;
         for &id in &self.order {
             let b = &self.blocks[&id];
             if b.y + b.height < scroll.y || b.y > scroll.y + viewport.height {
@@ -1113,15 +1135,15 @@ impl Preview {
                     if *quote {
                         scene
                             .under
-                            .push(deco(0., b.y, 3., b.height, theme.accent()));
+                            .push(deco(0., b.y, (size * 0.2).max(2.), b.height, theme.accent()));
                     }
                     if *code {
                         scene
                             .under
                             .push(deco(0., b.y, width, b.height, theme.panel()));
                     }
-                    if let Some(marker) = marker {
-                        let at = Vec2::new(origin.x + items[0].x - 22., origin.y + b.y);
+                    if let Some((marker, marker_x)) = marker {
+                        let at = Vec2::new(origin.x + *marker_x, origin.y + b.y);
                         marker_draws.push((marker.clone(), at));
                     }
                     for p in items {
@@ -1129,7 +1151,7 @@ impl Preview {
                         if b.y + p.y + c.height >= scroll.y
                             && b.y + p.y <= scroll.y + viewport.height
                         {
-                            placed.push((p.id, Vec2::new(origin.x + p.x, origin.y + b.y + p.y)));
+                            placed.push((p.id, Vec2::new(origin.x + p.x, origin.y + b.y + p.y), viewport, None));
                         }
                     }
                 }
@@ -1159,38 +1181,49 @@ impl Preview {
                                 Color([0.017, 0.023, 0.032, 1.])
                             },
                         ));
-                        scene.under.push(deco(0., y, t.width, 1., theme.grid()));
+                        scene.under.push(deco(0., y, t.width, rule, theme.grid()));
                         for col in 0..t.align.len() {
+                            let col_x = col as f32 * cw;
                             scene
                                 .under
-                                .push(deco(col as f32 * cw, y, 1., h, theme.grid()));
-                            placed.push((
-                                model.rows[row].cells[col].id,
-                                Vec2::new(origin.x + col as f32 * cw + 10., origin.y + y + 8.),
-                            ));
+                                .push(deco(col_x, y, rule, h, theme.grid()));
+                            let cell_box = Rect::new(
+                                origin.x + col_x + rule,
+                                origin.y + y,
+                                (cw - rule * 2.).max(0.),
+                                h,
+                            );
+                            if let Some(cell_clip) = intersect_rect(viewport, cell_box) {
+                                placed.push((
+                                    model.rows[row].cells[col].id,
+                                    Vec2::new(origin.x + col_x + pad_x, origin.y + y + pad_y),
+                                    cell_clip,
+                                    Some(cell_box),
+                                ));
+                            }
                         }
-                        scene.under.push(deco(t.width - 1., y, 1., h, theme.grid()));
+                        scene.under.push(deco(t.width - rule, y, rule, h, theme.grid()));
                         row += 1;
                     }
                     scene
                         .under
-                        .push(deco(0., b.y + b.height - 1., t.width, 1., theme.grid()));
+                        .push(deco(0., b.y + b.height - rule, t.width, rule, theme.grid()));
                 }
                 LayoutContent::Rule => {
                     scene
                         .under
-                        .push(deco(0., b.y + 5., width, 1., theme.grid()))
+                        .push(deco(0., b.y + (b.height - rule) * 0.5, width, rule, theme.grid()))
                 }
             }
         }
-        for (id, at) in placed {
+        for (id, at, clip, deco_clip) in placed {
             let key = self.key(id);
             let c = self.texts.get_mut(&id).unwrap();
             if text.measure(c.handle).line_count() == 0 {
                 c.shape(text, key, &mut Work::default());
             }
             if let Some(math) = &mut c.math {
-                math.draw(text, c.style.chain, at, c.size, c.color, viewport, &mut scene.draws, &mut scene.over);
+                math.draw(text, c.style.chain, at, c.size, c.color, clip, &mut scene.draws, &mut scene.over);
                 scene.placed.push((id, at));
                 continue;
             }
@@ -1200,10 +1233,16 @@ impl Preview {
                 size: c.size,
                 color: c.color,
                 paint: c.paint,
-                clip: Some(viewport),
+                clip: Some(clip),
             });
             if self.source_mode { scene.placed.push((id, at)); continue; }
             let layout = text.measure(c.handle);
+            let code_pad = (c.size * 0.125).max(2.);
+            let line_h = (c.size / 16.).max(1.);
+            let clip_deco = |r: Rect| match deco_clip {
+                Some(b) => intersect_rect(r, b),
+                None => Some(r),
+            };
             for r in &c.rich.runs {
                 let flags = r.flags | c.flags;
                 if flags & (inline::CODE | inline::STRIKE | inline::LINK) == 0 {
@@ -1214,25 +1253,22 @@ impl Preview {
                     let y = at.y + span.y_em * c.size;
                     let w = span.width_em * c.size;
                     if flags & inline::CODE != 0 && c.flags & inline::CODE == 0 {
-                        scene.under.push(Decoration {
-                            rect: Rect::new(x - 2., y, w + 4., span.height_em * c.size),
-                            color: theme.panel(),
-                        });
+                        if let Some(rect) = clip_deco(Rect::new(x - code_pad, y, w + code_pad * 2., span.height_em * c.size)) {
+                            scene.under.push(Decoration { rect, color: theme.panel() });
+                        }
                     }
                     if flags & inline::STRIKE != 0 {
-                        scene.over.push(Decoration {
-                            rect: Rect::new(x, y + c.size * 0.6, w, 1.),
-                            color: c.color,
-                        });
+                        if let Some(rect) = clip_deco(Rect::new(x, y + c.size * 0.6, w, line_h)) {
+                            scene.over.push(Decoration { rect, color: c.color });
+                        }
                     }
                     if flags & inline::LINK != 0 {
                         // Font metrics and leading move the baseline; a fixed
                         // offset from the line top can cut through the glyphs.
                         let baseline = layout.line(span.line_index).unwrap().baseline_em;
-                        scene.over.push(Decoration {
-                            rect: Rect::new(x, at.y + (baseline + 0.1) * c.size, w, 1.),
-                            color: theme.accent(),
-                        });
+                        if let Some(rect) = clip_deco(Rect::new(x, at.y + (baseline + 0.1) * c.size, w, line_h)) {
+                            scene.over.push(Decoration { rect, color: theme.accent() });
+                        }
                     }
                 }
             }
@@ -1811,7 +1847,7 @@ mod tests {
                             );
                             assert!((underline.rect.x - (at.x + span.x_em * c.size)).abs() < 0.001);
                             assert!((underline.rect.width - span.width_em * c.size).abs() < 0.001);
-                            assert_eq!(underline.rect.height, 1.);
+                            assert_eq!(underline.rect.height, (c.size / 16.).max(1.));
                             assert_eq!(underline.color, theme.accent());
                         }
                     }
@@ -2144,6 +2180,52 @@ mod tests {
             view.texts[&doc.blocks()[0].id].fonts[0].chain,
             faces.prose[1]
         );
+        view.release(&mut text);
+    }
+
+    #[test]
+    fn high_dpi_numbered_list_markers_clear_item_text() {
+        let (mut text, faces) = setup();
+        let doc = Document::new("1. first item\n10. tenth item\n100. hundredth item");
+        let mut view = Preview::new(307);
+        let size = 48.;
+        view.sync(&doc, &mut text, faces, Theme::default(), 900., size);
+        let scene = view.scene(&mut text, &doc, Rect::new(0., 0., 900., 2000.), Vec2::new(0., 0.));
+        // First 3 draws are item text blocks; next 3 draws are transient list markers.
+        assert_eq!(scene.draws.len(), 6);
+        for i in 0..3 {
+            let item = &scene.draws[i];
+            let marker = &scene.draws[3 + i];
+            let marker_right = marker.at.x + text.measure(marker.block).width_em() * marker.size;
+            assert!(
+                item.at.x >= marker_right + size * 0.4,
+                "row {i}: marker right {marker_right} collided with item x {}",
+                item.at.x
+            );
+        }
+        // Wider 3-digit marker gets a wider gutter than single-digit marker.
+        assert!(scene.draws[2].at.x > scene.draws[0].at.x);
+        view.release(&mut text);
+    }
+
+    #[test]
+    fn high_dpi_table_scales_padding_and_clips_cells_to_columns() {
+        let (mut text, faces) = setup();
+        let doc = Document::new("| Col | Val |\n| --- | ---: |\n| `very_long_unbroken_identifier_token` | 2.2 |");
+        let mut view = Preview::new(308);
+        let size = 48.;
+        let width = 600.;
+        view.sync(&doc, &mut text, faces, Theme::default(), width, size);
+        let scene = view.scene(&mut text, &doc, Rect::new(0., 0., width, 2000.), Vec2::new(0., 0.));
+        let col_w = width / 2.;
+        // First column cell draw is clipped strictly inside column 0 (does not bleed into column 1).
+        let body_col0 = &scene.draws[2];
+        let clip = body_col0.clip.expect("table cell clip");
+        assert!(clip.x + clip.width <= col_w);
+        assert!(body_col0.at.x >= size * 0.6);
+        // Inline-code background decoration is also clipped to column 0.
+        let code_bg = scene.under.iter().find(|d| d.color == Theme::default().panel() && d.rect.height < size * 2.);
+        assert!(code_bg.is_some_and(|d| d.rect.x + d.rect.width <= col_w));
         view.release(&mut text);
     }
 }
