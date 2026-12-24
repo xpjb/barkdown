@@ -882,7 +882,7 @@ dependencies = [
 [[package]]
 name = "sanscale"
 version = "0.1.0"
-source = "git+https://github.com/xpjb/sanscale?rev=fd019322ce7066c11f1be3d8b40c2fea1c72f245#fd019322ce7066c11f1be3d8b40c2fea1c72f245"
+source = "git+https://github.com/xpjb/sanscale?rev=43d8754f8b97c78b513d710cd67e7e0c0ed61b53#43d8754f8b97c78b513d710cd67e7e0c0ed61b53"
 dependencies = [
  "bytemuck",
  "glam",
