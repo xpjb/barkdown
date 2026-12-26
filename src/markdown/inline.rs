@@ -191,6 +191,7 @@ fn parse_inner(s: &str, table: bool) -> RichText {
     let mut links = Vec::new();
     let mut hidden = vec![false; b.len()];
     let mut opaque = vec![false; b.len()];
+    let mut in_link = vec![false; b.len()];
     let mut events: Vec<(usize, u8, i32)> = Vec::new();
     let mut mark = |range: Range<usize>, flag: u8| {
         events.push((range.start, flag, 1));
@@ -269,6 +270,7 @@ fn parse_inner(s: &str, table: bool) -> RichText {
                         hidden[i] = true;
                         hidden[close..=end].fill(true);
                         opaque[close..=end].fill(true);
+                        in_link[i..=end].fill(true);
                         let image = i > 0
                             && b[i - 1] == b'!'
                             && !hidden[i - 1]
@@ -289,6 +291,104 @@ fn parse_inner(s: &str, table: bool) -> RichText {
                         mark(i + 1..close, if image { IMAGE } else { LINK });
                     }
                 }
+            }
+        }
+        i += s[i..].chars().next().unwrap().len_utf8();
+    }
+    i = 0;
+    while i < b.len() {
+        if opaque[i] || hidden[i] || in_link[i] {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'\\' {
+            i += 1;
+            if i < b.len() {
+                i += s[i..].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        if b[i] == b'<'
+            && (s[i + 1..].starts_with("https://") || s[i + 1..].starts_with("http://"))
+        {
+            let scheme_len = if s[i + 1..].starts_with("https://") { 8 } else { 7 };
+            let mut end = i + 1 + scheme_len;
+            while end < b.len() && !opaque[end] && !hidden[end] && !in_link[end] {
+                let ch = s[end..].chars().next().unwrap();
+                if ch == '>' || ch.is_whitespace() || ch == '<' {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            if b.get(end) == Some(&b'>') && end > i + 1 + scheme_len {
+                hidden[i] = true;
+                hidden[end] = true;
+                opaque[i..=end].fill(true);
+                in_link[i..=end].fill(true);
+                links.push(Link {
+                    source: i + 1..end,
+                    destination: s[i + 1..end].to_owned(),
+                });
+                mark(i + 1..end, LINK);
+                i = end + 1;
+                continue;
+            }
+        }
+        let scheme_len = if s[i..].starts_with("https://") {
+            8
+        } else if s[i..].starts_with("http://") {
+            7
+        } else {
+            0
+        };
+        if scheme_len > 0 && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let mut end = i + scheme_len;
+            while end < b.len() && !opaque[end] && !hidden[end] && !in_link[end] {
+                let ch = s[end..].chars().next().unwrap();
+                if ch.is_whitespace()
+                    || matches!(ch, '<' | '>' | '"' | '`' | '\u{e200}'..='\u{e202}')
+                {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            while end > i + scheme_len {
+                let last = b[end - 1];
+                let trim = match last {
+                    b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'"' | b'*' | b'~' => true,
+                    b')' => {
+                        let slice = &b[i..end];
+                        slice.iter().filter(|&&c| c == b')').count()
+                            > slice.iter().filter(|&&c| c == b'(').count()
+                    }
+                    b']' => {
+                        let slice = &b[i..end];
+                        slice.iter().filter(|&&c| c == b']').count()
+                            > slice.iter().filter(|&&c| c == b'[').count()
+                    }
+                    b'}' => {
+                        let slice = &b[i..end];
+                        slice.iter().filter(|&&c| c == b'}').count()
+                            > slice.iter().filter(|&&c| c == b'{').count()
+                    }
+                    _ => false,
+                };
+                if trim {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            if end > i + scheme_len && !s[i + scheme_len..end].starts_with('/') {
+                opaque[i..end].fill(true);
+                in_link[i..end].fill(true);
+                links.push(Link {
+                    source: i..end,
+                    destination: s[i..end].to_owned(),
+                });
+                mark(i..end, LINK);
+                i = end;
+                continue;
             }
         }
         i += s[i..].chars().next().unwrap().len_utf8();
@@ -425,7 +525,7 @@ fn parse_inner(s: &str, table: bool) -> RichText {
             i += 2;
             continue;
         }
-        if flags & CODE == 0 {
+        if flags & CODE == 0 && !opaque[i] {
             if b[i] == b'\\' && b.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
                 out.push(&s[i + 1..i + 2], flags, i..i + 2, false);
                 i += 2;
@@ -574,5 +674,27 @@ mod tests {
                 assert!(s.is_char_boundary(m.source.start) && s.is_char_boundary(m.source.end));
             }
         }
+    }
+
+    #[test]
+    fn bare_and_angle_autolinks_preserve_underscores_and_trim_punctuation() {
+        let s = "Check https://github.com/xpjb/vibe_cord_app, (https://en.wikipedia.org/wiki/Rust_(lang)). Also <https://example.org/a_b> and `https://not-a-link.test`!";
+        let p = parse(s);
+        assert_eq!(
+            p.links
+                .iter()
+                .map(|l| l.destination.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "https://github.com/xpjb/vibe_cord_app",
+                "https://en.wikipedia.org/wiki/Rust_(lang)",
+                "https://example.org/a_b",
+            ]
+        );
+        assert!(p.text.contains("https://github.com/xpjb/vibe_cord_app,"));
+        assert!(p.text.contains("https://example.org/a_b"));
+        assert!(!p.text.contains("<https://example.org/a_b>"));
+        let idx = p.text.find("vibe_cord_app").unwrap();
+        assert!(p.runs.iter().any(|r| r.range.contains(&idx) && r.flags == LINK));
     }
 }
